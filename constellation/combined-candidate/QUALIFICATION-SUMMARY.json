@@ -3,6 +3,7 @@
   "candidate": "constellation-canonical-candidate-20261010",
   "status": "prepared candidate; not approved, not published, not distributed, not Beta Candidate 1",
   "qualification_of_this_archive": "Recorded in QUALIFICATION.json beside the archive. This file states no result for this exact archive.",
+  "historical_q2_correction": "Q2 was partial. The installed-module tests passed on Python 3.10.12 and the full source suite failed with 86 errors in 269 tests. See QUALIFICATION-CORRECTION-20261214.md for the tested archive and receipts.",
   "scope": "Fresh private Ubuntu 22.04 amd64 VM, one enrolled unit, a supervised session of up to four hours, ended the same day. No unattended operation is claimed. The human operability study is prepared and has not been run.",
   "changed_packages": [
     "nq-ng",
