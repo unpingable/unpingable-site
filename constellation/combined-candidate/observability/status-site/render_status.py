@@ -20,6 +20,7 @@ import tempfile
 import time
 
 SCHEMA = "constellation.status_site.v1"
+ATTENTION_ONLY = "AG, Docket and observer liveness coverage is unavailable"
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
 # Rule id -> (runbook document key, anchor); mirrors the evaluator registry.
@@ -186,12 +187,15 @@ def load_attention(a, now):
         "identity": i.get("identity") if isinstance(i.get("identity"), dict) else {},
     } for i in report.get("inputs") or []]
     a_age = age(now, ev)
-    stale = a_age is None or a_age > a.report_max_age
+    future = ev is not None and ev > now
+    stale = future or ev is None or now - ev > a.report_max_age
     return {
         "available": True, "site": report.get("site"),
         "evaluated_at": report.get("evaluated_at"), "age_seconds": a_age,
         "current": not stale,
-        "stale_reason": ("evaluator report is %s old (limit %s)" % (human(a_age), human(a.report_max_age))) if stale else None,
+        "stale_reason": ("evaluator report evaluated_at is in the future" if future else
+                         ("evaluator report has no source timestamp" if ev is None else
+                          "evaluator report is %s old (limit %s)" % (human(a_age), human(a.report_max_age)))) if stale else None,
         "policy_digest": report.get("attention_policy_digest"),
         "registry": report.get("registry"), "dry_run": bool(report.get("dry_run")),
         "active": active, "pending": pending, "inputs": inputs,
@@ -312,6 +316,11 @@ def load_nightshift(a, now):
         newest = con.execute(
             "SELECT cycle_id, status, updated_at, snapshot_json FROM canonical_observation_cycles "
             "ORDER BY updated_at DESC LIMIT 1").fetchone()
+        # A newer closed cycle does not settle a different cycle's recovery.
+        unsettled = con.execute(
+            "SELECT cycle_id, status, updated_at FROM canonical_observation_cycles "
+            "WHERE status IN ('awaiting_ag_reconciliation', 'recovery_required') "
+            "ORDER BY updated_at DESC, cycle_id LIMIT 1").fetchone()
     finally:
         con.close()
 
@@ -327,10 +336,14 @@ def load_nightshift(a, now):
         ts = parse_ts(closed[1])
         out["last_closed"] = {"cycle_id": closed[0], "updated_at": closed[1],
                               "age_seconds": age(now, ts), "attention": attn(closed[2]),
-                              "current": ts is not None and (now - ts) <= a.nightshift_max_age}
+                              "current": ts is not None and 0 <= now - ts <= a.nightshift_max_age}
     if newest:
         out["newest"] = {"cycle_id": newest[0], "status": newest[1], "updated_at": newest[2],
                          "age_seconds": age(now, parse_ts(newest[2])), "attention": attn(newest[3])}
+    if unsettled:
+        ts = parse_ts(unsettled[2])
+        out["unsettled"] = {"cycle_id": unsettled[0], "status": unsettled[1], "updated_at": unsettled[2],
+                            "current": ts is not None and 0 <= now - ts <= a.nightshift_max_age}
     out["max_age_seconds"] = a.nightshift_max_age
     return out
 
@@ -402,17 +415,22 @@ def build_status(a, now):
     nqs = guarded(load_nq_status, a, now)
     saved = guarded(load_saved_checks, a, now)
     ns = guarded(load_nightshift, a, now)
+    unsettled = ns.get("unsettled")
     builds = guarded(load_builds, a, now)
     tls = guarded(load_tls, a, now)
 
-    if not attention.get("available"):
+    if unsettled and unsettled["current"]:
+        state, why = "attention", "Nightshift cycle %s is %s" % (unsettled["cycle_id"], unsettled["status"])
+    elif not attention.get("available"):
         state, why = "unknown", "evaluator report unavailable: " + attention["reason"]
     elif not attention["current"]:
         state, why = "unknown", attention["stale_reason"]
     elif attention["active"]:
         state, why = "attention", "%d active condition(s)" % len(attention["active"])
+    elif unsettled:
+        state, why = "unknown", "Nightshift cycle %s has noncurrent recovery evidence" % unsettled["cycle_id"]
     else:
-        state, why = "all_clear", "no active attention conditions"
+        state, why = "attention_only_clear", ATTENTION_ONLY
 
     prov = {
         "status_artifact_id": posture.get("artifact_id") if posture.get("available") else None,
@@ -460,7 +478,7 @@ def validate_status(doc):
     if doc.get("schema") != SCHEMA:
         errs.append("schema is not " + SCHEMA)
     st = (doc.get("attention_state") or {}).get("state")
-    if st not in ("all_clear", "attention", "unknown"):
+    if st not in ("attention_only_clear", "attention", "unknown"):
         errs.append("attention_state.state invalid: %r" % st)
     for path in (("attention", "report"), ("attention", "host_posture"),
                  ("support", "watchers"), ("support", "saved_checks"),
@@ -514,9 +532,9 @@ def render_html(s):
     # Layer 1
     w("<h2 id=attention>1. Current attention</h2>")
     cls, text = {
-        "all_clear": ("ok", "All clear: no active attention conditions."),
+        "attention_only_clear": ("warn", "Attention-only clear at render time. %s." % st["reason"]),
         "attention": ("bad", "Attention: %s." % st["reason"]),
-        "unknown": ("warn", "Attention state unknown: %s. This is an interface problem, not an all-clear." % st["reason"]),
+        "unknown": ("warn", "Attention state unknown: %s." % st["reason"]),
     }[st["state"]]
     w('<p class="banner %s">%s</p>' % (cls, E(text)))
     if att.get("available"):

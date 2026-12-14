@@ -1,0 +1,87 @@
+"""Render the candidate with a current empty report and real Nightshift rows."""
+from datetime import datetime, timedelta
+import json
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+RENDERER = Path(__file__).with_name("render_status.py")
+NOW = "2026-12-14T18:00:00Z"
+OBSERVED = "2026-12-14T17:59:30Z"
+
+
+class ActionCoverage(unittest.TestCase):
+    def render(self, status, observed=OBSERVED, **report_changes):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            report = {
+                "schema": "constellation.attention_report.v1", "evaluated_at": OBSERVED,
+                "site": "test-site", "conditions": [], "inputs": [], "dry_run": False,
+            }
+            report.update(report_changes)
+            (root / "report.json").write_text(json.dumps(report))
+            (root / "state.json").write_text("{}")
+            db = root / "nightshift.sqlite"
+            if status:
+                with sqlite3.connect(db) as con:
+                    con.execute("CREATE TABLE canonical_observation_cycles "
+                                "(cycle_id TEXT, status TEXT, updated_at TEXT, snapshot_json TEXT)")
+                    con.execute("INSERT INTO canonical_observation_cycles VALUES (?, ?, ?, '{}')",
+                                ("cycle-1", status, observed))
+            out = root / "out"
+            subprocess.run([sys.executable, str(RENDERER), "--out", str(out), "--now", NOW, "--no-tls",
+                            "--attention-dir", str(root), "--nightshift-db", str(db), "--report-max-age", "600",
+                            "--posture-root", str(root / "posture"), "--saved-checks", str(root / "checks")],
+                           check=True, capture_output=True, env={"PATH": "/nonexistent"})
+            return json.loads((out / "status.json").read_text()), (out / "index.html").read_text()
+
+    def test_unsettled_nightshift_is_attention(self):
+        for status in ("awaiting_ag_reconciliation", "recovery_required"):
+            with self.subTest(status=status):
+                doc, html = self.render(status)
+                self.assertEqual(doc["attention"]["report"]["active"], [])
+                self.assertEqual(doc["attention_state"]["state"], "attention")
+                self.assertIn(status, html)
+
+    def test_clear_report_without_ag_and_docket_has_only_attention_coverage(self):
+        for status in (None, "closed"):
+            with self.subTest(status=status):
+                doc, html = self.render(status)
+                self.assertEqual(doc["attention_state"]["state"], "attention_only_clear")
+                self.assertIn("AG, Docket", html)
+                self.assertNotIn("All clear", html)
+
+    def test_attention_report_currentness_vectors(self):
+        # Campaign source: /data/git/.lanes/constellation-audit-20261214/contracts/currentness-vectors.json
+        # SHA-256: dd9fc61176b1abd36edd86981632fb7a95457d47a40d20f49b959bd156fb2c16
+        vectors = json.loads(RENDERER.with_name("currentness-vectors.json").read_text())
+        now = datetime.fromisoformat(NOW.replace("Z", "+00:00"))
+        for case in vectors["cases"]:
+            inputs, expected = case["in"], case["expect"]
+            # Monitor binds the underlying payload. This view receives a report,
+            # whose applicable vectors exercise the report's clock and judgment.
+            if not inputs["accepted"] or inputs["contradiction"]:
+                continue
+            with self.subTest(case=case["id"]):
+                age = inputs["source_age_s"]
+                evaluated = None if age is None else (now - timedelta(seconds=age)).isoformat()
+                failing = inputs["judgment"] == "failing"
+                doc, html = self.render("closed", evaluated_at=evaluated,
+                                        conditions=[{"id": "condition", "active": True}] if failing else [])
+                self.assertEqual(doc["attention"]["report"]["current"],
+                                 expected["presentation"] == "CURRENT")
+                expected_state = ("attention_only_clear" if expected["may_show_healthy"] else
+                                  "attention" if expected["presentation"] == "CURRENT" else "unknown")
+                self.assertEqual(doc["attention_state"]["state"], expected_state)
+                self.assertNotIn("All clear", html)
+
+    def test_stale_or_future_nightshift_recovery_is_unknown(self):
+        for observed in ("2026-12-14T15:00:00Z", "2026-12-14T20:00:00Z"):
+            with self.subTest(observed=observed):
+                doc, html = self.render("recovery_required", observed=observed)
+                self.assertEqual(doc["attention_state"]["state"], "unknown")
+                self.assertIn("noncurrent recovery evidence", html)
