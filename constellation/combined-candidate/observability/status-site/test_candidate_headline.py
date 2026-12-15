@@ -143,6 +143,59 @@ def test_state_must_be_current_and_match_report(tmp_path, state, presentation):
     assert not report["inputs"] and "nightshift_store_bound" not in report
 
 
+@pytest.mark.parametrize("status", ["closed", "recovery_required", "awaiting_ag_reconciliation"])
+def test_future_cycle_is_contradictory(tmp_path, status):
+    with sqlite3.connect(tmp_path / "nightshift.sqlite") as con:
+        con.execute("CREATE TABLE canonical_observation_cycles "
+                    "(cycle_id TEXT, status TEXT, updated_at TEXT, snapshot_json TEXT)")
+        snap = json.dumps({"attention": {"class": "display"}})
+        con.execute("INSERT INTO canonical_observation_cycles VALUES ('previous','closed',?,?)", (NOW, snap))
+        con.execute("INSERT INTO canonical_observation_cycles VALUES ('future',?,?,?)", (status, FUTURE, snap))
+    headline, html = render(tmp_path, prepared=True)
+    assert headline["state"] == "unknown"
+    assert "CONTRADICTORY" in headline["reason"] and "updated_at is in the future" in headline["reason"]
+    assert headline["reason"] in html and "older than" not in html
+    cycles = json.loads((tmp_path / "out/status.json").read_text())["support"]["nightshift"]
+    for key in ("newest", "last_closed" if status == "closed" else "unsettled"):
+        assert cycles[key]["presentation"] == "CONTRADICTORY"
+        assert not cycles[key]["current"]
+        assert "attention" not in cycles[key] and "status" not in cycles[key]
+    with sqlite3.connect(tmp_path / "out/projection.sqlite") as con:
+        assert not con.execute("SELECT * FROM nightshift_cycles WHERE cycle_id='future'").fetchall()
+
+
+@pytest.mark.parametrize("state", [
+    {"site": "other", "updated_at": NOW_SECONDS},
+    {"schema": "unrelated", "updated_at": NOW_SECONDS},
+    {"updated_at": NOW_SECONDS - 1}, {"updated_at": float(NOW_SECONDS)},
+])
+def test_expired_report_needs_matching_state_for_history(tmp_path, state):
+    report = dict(fresh_until=NOW, conditions=[dict(id="foreign-active", active=True)],
+                  unresolved_deliveries=[dict(id="delivery")])
+    headline, html = render(tmp_path, report_changes=report, state=state)
+    raw = (tmp_path / "out/status.json").read_text()
+    assert headline["state"] == "unknown"
+    assert "foreign-active" not in raw + html and "last_known_failures" not in raw
+
+
+def test_expired_findings_are_only_historical(tmp_path):
+    report = dict(fresh_until=NOW, conditions=[dict(id="disk-full", active=True, note="private-note"),
+                                              dict(id="queue", first_seen=NOW), dict(id="clear")],
+                  unresolved_deliveries=[dict(id="private-delivery")])
+    headline, html = render(tmp_path, report_changes=report)
+    raw = (tmp_path / "out/status.json").read_text()
+    row = json.loads(raw)["attention"]["report"]
+    assert headline["state"] == "unknown" and row["presentation"] == "STALE"
+    assert not row["active"] and not row["pending"] and not row["inputs"]
+    assert row["unresolved_deliveries"] is None
+    for detail in ("active: disk-full", "pending: queue", "unresolved deliveries (1)"):
+        assert any("last known failing at " + NOW in item and detail in item for item in row["last_known_failures"])
+        assert detail in html.split("2. Support")[0]
+    assert "private-note" not in raw + html and "private-delivery" not in raw + html
+    with sqlite3.connect(tmp_path / "out/projection.sqlite") as con:
+        assert not con.execute("SELECT * FROM current_attention").fetchall()
+
+
 def test_closed_cycle_can_still_require_attention(tmp_path):
     headline, html = render(tmp_path, "finding")
     assert headline["state"] == "attention"

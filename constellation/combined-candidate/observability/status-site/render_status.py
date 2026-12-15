@@ -154,6 +154,24 @@ def load_posture(a, now):
     }
 
 
+def source_presentation(report, now, observed, max_age, name, field):
+    """Qualify the producer's clock independently of collection and publication."""
+    if report.get("refusal") or report.get("accepted", True) is not True:
+        return "REFUSED", "%s refused: %s" % (name, report.get("refusal") or "not accepted")
+    if report.get("contradiction"):
+        return "CONTRADICTORY", "%s contradiction: %s" % (name, report["contradiction"])
+    if observed is None:
+        return "UNKNOWN", "%s has no source timestamp" % name
+    if observed > now:
+        return "CONTRADICTORY", "%s %s is in the future" % (name, field)
+    expiry = parse_ts(report.get("fresh_until"))
+    if "fresh_until" in report and (expiry is None or expiry < observed):
+        return "CONTRADICTORY", "%s has invalid fresh_until" % name
+    if now - observed > max_age or (expiry is not None and now >= expiry):
+        return "STALE", "%s expired, last known at %s" % (name, report[field])
+    return "CURRENT", None
+
+
 def report_presentation(report, state, now, evaluated, max_age, expected_site):
     site = report.get("site")
     if not isinstance(site, str) or not site.strip():
@@ -162,21 +180,14 @@ def report_presentation(report, state, now, evaluated, max_age, expected_site):
         return "REFUSED", "evaluator report site differs from configured site"
     if not isinstance(state, dict) or not state.get("site"):
         return "REFUSED", "missing or invalid evaluator state site"
+    if state.get("schema", "constellation.attention_state.v1") != "constellation.attention_state.v1":
+        return "REFUSED", "unexpected evaluator state schema"
     if state.get("site") != site:
         return "REFUSED", "evaluator report and state have different sites"
-    if report.get("refusal") or report.get("accepted", True) is not True:
-        return "REFUSED", "evaluator report refused: %s" % (report.get("refusal") or "not accepted")
-    if report.get("contradiction"):
-        return "CONTRADICTORY", "evaluator report contradiction: %s" % report["contradiction"]
-    if evaluated is None:
-        return "UNKNOWN", "evaluator report has no source timestamp"
-    if evaluated > now:
-        return "CONTRADICTORY", "evaluator report evaluated_at is in the future"
-    expiry = parse_ts(report.get("fresh_until"))
-    if "fresh_until" in report and (expiry is None or expiry < evaluated):
-        return "CONTRADICTORY", "evaluator report has invalid fresh_until"
-    if now - evaluated > max_age or (expiry is not None and now >= expiry):
-        return "STALE", "evaluator report expired, last known at %s" % report["evaluated_at"]
+    presentation, reason = source_presentation(report, now, evaluated, max_age,
+                                               "evaluator report", "evaluated_at")
+    if reason:
+        return presentation, reason
     # Monitor stamps state and report with the same pass time (Unix seconds).
     updated = state.get("updated_at")
     if type(updated) is not int:
@@ -184,10 +195,30 @@ def report_presentation(report, state, now, evaluated, max_age, expected_site):
     if updated > now:
         return "CONTRADICTORY", "evaluator state updated_at is in the future"
     if now - updated > max_age:
-        return "STALE", "evaluator state expired, last known at %s" % iso(updated)
+        try:
+            last = iso(updated)
+        except (OverflowError, OSError, ValueError):
+            return "UNKNOWN", "evaluator state has invalid updated_at"
+        return "STALE", "evaluator state expired, last known at %s" % last
     if updated != evaluated:
         return "CONTRADICTORY", "evaluator state updated_at differs from report evaluated_at"
     return "CURRENT", None
+
+
+def last_attention_failures(report, state, evaluated):
+    # Expiry alone permits history. A stale state from another pass does not.
+    updated = state.get("updated_at")
+    if type(updated) is not int or updated != evaluated:
+        return
+    conditions = report.get("conditions")
+    if isinstance(conditions, list):
+        for row in conditions:
+            if isinstance(row, dict) and (row.get("active") or row.get("first_seen")):
+                kind = "active" if row.get("active") else "pending"
+                yield "evaluator has active or pending conditions (%s: %s)" % (kind, row.get("id") or "unnamed")
+    deliveries = report.get("unresolved_deliveries")
+    if isinstance(deliveries, list) and deliveries:
+        yield "evaluator has unresolved deliveries (%d)" % len(deliveries)
 
 
 def load_attention(a, now):
@@ -207,7 +238,12 @@ def load_attention(a, now):
         "current": presentation == "CURRENT", "stale_reason": reason,
     }
     if not result["current"]:
-        # Avoid projecting even partially parsed payload into JSON, HTML or SQLite.
+        # Only a matching, expired pass can contribute historical failures.
+        if presentation == "STALE":
+            failures = ["last known failing at %s: %s" % (report["evaluated_at"], item)
+                        for item in last_attention_failures(report, state, ev)]
+            if failures:
+                result["last_known_failures"] = failures
         return {**result, "active": [], "pending": [], "inputs": [], "unresolved_deliveries": None}
 
     if not isinstance(report.get("conditions"), list):
@@ -416,19 +452,23 @@ def load_nightshift(a, now, attention):
         except Exception:
             return {"class": None, "reason_code": None}
 
-    out = {"available": True, "site": site, "last_closed": None, "newest": None}
-    if closed:
-        ts = parse_ts(closed[2])
-        out["last_closed"] = {"cycle_id": closed[0], "updated_at": closed[2],
-                              "age_seconds": age(now, ts), "attention": attn(closed[3]),
-                              "current": ts is not None and 0 <= now - ts <= a.nightshift_max_age}
-    if newest:
-        out["newest"] = {"cycle_id": newest[0], "status": newest[1], "updated_at": newest[2],
-                         "age_seconds": age(now, parse_ts(newest[2])), "attention": attn(newest[3])}
+    def cycle(row):
+        if not row:
+            return None
+        cycle_id, status, updated, snapshot = row
+        ts = parse_ts(updated)
+        presentation, reason = source_presentation({"updated_at": updated}, now, ts,
+                                                   a.nightshift_max_age, "Nightshift cycle", "updated_at")
+        result = {"updated_at": updated, "current": presentation == "CURRENT", "presentation": presentation}
+        if reason:
+            result["reason"] = reason
+        if presentation in ("CURRENT", "STALE"):
+            result.update(cycle_id=cycle_id, status=status, age_seconds=age(now, ts), attention=attn(snapshot))
+        return result
+
+    out = {"available": True, "site": site, "last_closed": cycle(closed), "newest": cycle(newest)}
     if unsettled:
-        ts = parse_ts(unsettled[2])
-        out["unsettled"] = {"cycle_id": unsettled[0], "status": unsettled[1], "updated_at": unsettled[2],
-                            "current": ts is not None and 0 <= now - ts <= a.nightshift_max_age}
+        out["unsettled"] = cycle(unsettled)
     out["max_age_seconds"] = a.nightshift_max_age
     return out
 
@@ -538,7 +578,8 @@ def build_status(a, now):
     if not attention.get("available"):
         issues.append("evaluator report unavailable: " + attention["reason"])
     elif not attention["current"]:
-        issues.append(attention["stale_reason"])
+        issues.append("%s: %s" % (attention["presentation"], attention["stale_reason"]))
+        issues.extend(attention.get("last_known_failures", []))
     else:
         if attention.get('lifetime_issue'):
             issues.append(attention['lifetime_issue'])
@@ -574,18 +615,22 @@ def build_status(a, now):
         issues.append("Nightshift unavailable: " + ns["reason"])
     elif not closed:
         issues.append("Nightshift has no closed cycle for this site")
-    elif not closed["current"]:
-        issues.append("Nightshift last closed cycle is stale or has an invalid source time")
-    else:
+    elif closed["current"]:
         judgment = closed["attention"]["class"]
         if judgment in ("attention_required", "escalation_requested"):
             finding = "Nightshift cycle %s is %s" % (closed["cycle_id"], judgment)
         elif judgment != "display":
             issues.append("Nightshift closed cycle lacks a recognized attention class")
-    if newest and newest["status"] != "closed":
+    # One cycle can occupy several slots. Report its clock problem once.
+    for item in (closed, newest, unsettled):
+        if item and not item["current"]:
+            issue = "%s: %s" % (item["presentation"], item["reason"])
+            if item["presentation"] == "STALE":
+                issue += " (%s: %s)" % (item["cycle_id"], item["status"])
+            if issue not in issues:
+                issues.append(issue)
+    if newest and newest["current"] and newest["status"] != "closed":
         issues.append("Nightshift newest cycle is %s" % newest["status"])
-    if unsettled and not unsettled["current"]:
-        issues.append("Nightshift cycle %s has noncurrent recovery evidence" % unsettled["cycle_id"])
 
     # Independent active findings survive reduced observation confidence.
     if attention.get("available") and attention["current"] and attention["active"]:
@@ -785,14 +830,17 @@ def render_html(s):
         w("<p>Site: <code>%s</code></p>" % E(ns["site"]))
         lc = ns["last_closed"]
         if lc:
-            w("<p>Last closed cycle: %s ago (%s)%s; attention class <code>%s</code> / <code>%s</code>.</p>" % (
-                E(human(lc["age_seconds"])), E(lc["updated_at"]),
-                "" if lc["current"] else ' <span class=warn>older than %s</span>' % E(human(ns["max_age_seconds"])),
-                E(str(lc["attention"]["class"])), E(str(lc["attention"]["reason_code"]))))
+            when = ("%s ago (%s)" % (human(lc["age_seconds"]), lc["updated_at"]) if lc["current"]
+                    else "%s: %s" % (lc["presentation"], lc["reason"]))
+            w('<p>Last closed cycle: %s' % E(when))
+            if "attention" in lc:
+                w("; attention class <code>%s</code> / <code>%s</code>" % (
+                    E(str(lc["attention"]["class"])), E(str(lc["attention"]["reason_code"]))))
+            w(".</p>")
         else:
             w("<p class=warn>No closed cycle recorded.</p>")
         nw = ns["newest"]
-        if nw:
+        if nw and nw["current"]:
             w("<p class=mut>Newest cycle: status %s, %s ago.</p>" % (E(nw["status"]), E(human(nw["age_seconds"]))))
     else:
         w(_na(ns))
@@ -887,12 +935,12 @@ def build_projection(path, s, now):
         ns = s["support"]["nightshift"]
         if ns.get("available"):
             lc = ns["last_closed"]
-            if lc:
+            if lc and "cycle_id" in lc:
                 con.execute("INSERT INTO nightshift_cycles VALUES(?,?,?,?,?,?,?,?)", (
                     "last_closed", lc["cycle_id"], "closed", lc["updated_at"], lc["age_seconds"],
                     lc["attention"]["class"], lc["attention"]["reason_code"], p))
             nw = ns["newest"]
-            if nw:
+            if nw and "cycle_id" in nw:
                 con.execute("INSERT INTO nightshift_cycles VALUES(?,?,?,?,?,?,?,?)", (
                     "newest", nw["cycle_id"], nw["status"], nw["updated_at"], nw["age_seconds"],
                     nw["attention"]["class"], nw["attention"]["reason_code"], p))

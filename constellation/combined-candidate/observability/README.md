@@ -55,6 +55,11 @@ Build identities describe the installation and TLS may be disabled on
 a local deployment. These are also advisory. Missing or noncurrent
 advisories appear next to the headline and in `attention_state.advisories`.
 
+Check `support.nightshift` for each selected cycle's `presentation`.
+A future `updated_at` is `CONTRADICTORY`. The page names the clock error
+and withholds that cycle's status and judgment. An expired cycle is
+`STALE` and shows its last known time and status.
+
 The status renderer selects closed, newest and unsettled Nightshift cycles for
 the current evaluator site. It filters a site column directly when present.
 The canonical Nightshift table has no site column. For that layout, the
@@ -64,10 +69,12 @@ A conflicting site in a cycle snapshot excludes that row. Use a separate
 canonical database per site. The renderer cannot detect untagged rows copied
 between databases.
 
-Only current evaluator reports contribute conditions and inputs to JSON,
-HTML or SQLite. A stale report shows its last known time. Refused and
-contradictory reports show the reason. A clear headline covers attention
-alone and excludes AG, Docket and observer liveness.
+On expiry, the banner and `attention.report.last_known_failures` retain
+active and pending condition IDs and unresolved delivery counts at the
+source time. This history requires evaluator state from the same site and
+pass. Only current reports populate the current lists and SQLite's
+`current_attention` table. Refused and contradictory reports show the
+reason. Confirm recovery with a new current report.
 
 ## Boundary rules
 

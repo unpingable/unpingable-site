@@ -98,9 +98,11 @@ class ActionCoverage(unittest.TestCase):
                                              ("pending", "pending-marker", active and show),
                                              ("inputs", "input-marker", show)]:
                     self.assertEqual(bool(report[key]), visible, key)
-                    self.assertEqual(marker in json.dumps(doc), visible)
-                    if not visible or key != "pending":
-                        self.assertEqual(marker in html, visible)
+                    historical = expected["may_show_payload"] == "last-known-only" and key != "inputs"
+                    history = report.get("last_known_failures", [])
+                    self.assertEqual(any(marker in item for item in history), historical)
+                    self.assertEqual(marker in json.dumps(doc), visible or historical)
+                    self.assertEqual(marker in html, historical or (visible and key != "pending"))
                 self.assertEqual(report["presentation"], expected["presentation"])
                 self.assertEqual(report["current"], show)
                 if not show:
@@ -161,4 +163,6 @@ class ActionCoverage(unittest.TestCase):
             with self.subTest(observed=observed):
                 doc, html = self.render("recovery_required", observed=observed)
                 self.assertEqual(doc["attention_state"]["state"], "unknown")
-                self.assertIn("noncurrent recovery evidence", html)
+                expected = "STALE" if observed < NOW else "CONTRADICTORY"
+                self.assertEqual(doc["support"]["nightshift"]["unsettled"]["presentation"], expected)
+                self.assertIn(expected, html)
