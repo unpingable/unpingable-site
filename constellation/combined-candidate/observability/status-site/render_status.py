@@ -615,11 +615,15 @@ def build_status(a, now):
         issues.append("Nightshift unavailable: " + ns["reason"])
     elif not closed:
         issues.append("Nightshift has no closed cycle for this site")
-    elif closed["current"]:
+    elif closed["presentation"] in ("CURRENT", "STALE"):
         judgment = closed["attention"]["class"]
         if judgment in ("attention_required", "escalation_requested"):
-            finding = "Nightshift cycle %s is %s" % (closed["cycle_id"], judgment)
-        elif judgment != "display":
+            message = "Nightshift cycle %s is %s" % (closed["cycle_id"], judgment)
+            if closed["current"]:
+                finding = message
+            else:
+                issues.append("last known failing at %s: %s" % (closed["updated_at"], message))
+        elif closed["current"] and judgment != "display":
             issues.append("Nightshift closed cycle lacks a recognized attention class")
     # One cycle can occupy several slots. Report its clock problem once.
     for item in (closed, newest, unsettled):
@@ -832,6 +836,8 @@ def render_html(s):
         if lc:
             when = ("%s ago (%s)" % (human(lc["age_seconds"]), lc["updated_at"]) if lc["current"]
                     else "%s: %s" % (lc["presentation"], lc["reason"]))
+            if lc["presentation"] == "STALE":
+                when += " (status %s)" % lc["status"]
             w('<p>Last closed cycle: %s' % E(when))
             if "attention" in lc:
                 w("; attention class <code>%s</code> / <code>%s</code>" % (

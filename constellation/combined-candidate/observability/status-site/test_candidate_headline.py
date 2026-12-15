@@ -1,4 +1,5 @@
 """Run the renderer with one missing or noncurrent input at a time."""
+from datetime import datetime
 import json
 from pathlib import Path
 import sqlite3
@@ -16,11 +17,12 @@ FUTURE = "2026-12-14T19:00:00Z"
 NOW_SECONDS = 1797271200
 
 
-def render(tmp_path, fault=None, *, site="east", prepared=False, report_changes=None, state=None):
+def render(tmp_path, fault=None, *, site="east", prepared=False, report_changes=None, state=None, now=NOW):
+    now_seconds = int(datetime.fromisoformat(now.replace("Z", "+00:00")).timestamp())
     out = tmp_path / "out"
     db = tmp_path / "nightshift.sqlite"
     source = {"kind": "nightshift", "label": "cycles", "status": "ok", "source": str(db)}
-    report = dict(schema="constellation.attention_report.v1", site=site, evaluated_at=NOW,
+    report = dict(schema="constellation.attention_report.v1", site=site, evaluated_at=now,
                   conditions=[], inputs=[source], dry_run=False, exit_class="clean", exit_code=0,
                   unresolved_deliveries=[])
     report.update(report_changes or {})
@@ -31,13 +33,13 @@ def render(tmp_path, fault=None, *, site="east", prepared=False, report_changes=
     if fault == "old report":
         report["evaluated_at"] = OLD
     if fault == "expired input":
-        source["identity"] = {"fresh_until": NOW}
+        source["identity"] = {"fresh_until": now}
     if fault == "refused input":
         source["status"] = "refused"
     if fault == "missing input":
         report["inputs"] = []
     if fault == "pending":
-        report["conditions"] = [dict(id="p", first_seen=NOW, active=False)]
+        report["conditions"] = [dict(id="p", first_seen=now, active=False)]
     if fault == "wrong path":
         source["source"] += ".other"
     if fault == "duplicate":
@@ -48,16 +50,16 @@ def render(tmp_path, fault=None, *, site="east", prepared=False, report_changes=
         (tmp_path / "report.json").write_text(json.dumps(report))
     if fault != "state":
         if state is None:
-            state = {"updated_at": NOW_SECONDS}
+            state = {"updated_at": now_seconds}
         (tmp_path / "state.json").write_text(json.dumps({"site": report["site"], **state}))
     if fault != "posture":
         pointer = dict(schema="constellation.status_current_pointer.v1", artifact_id="sha256:" + "a" * 64)
         (tmp_path / "CURRENT").write_text(json.dumps(pointer))
-        (tmp_path / "objects").mkdir()
-        now = NOW_SECONDS * 1000
+        (tmp_path / "objects").mkdir(exist_ok=True)
+        now_ms = now_seconds * 1000
         artifact = dict(schema="constellation.status_artifact.v1", aggregate_state="healthy",
-                        generated_at_unix_ms=now + (1000 if fault == "future posture" else -1000),
-                        fresh_until_unix_ms=now + (0 if fault == "old posture" else 60000))
+                        generated_at_unix_ms=now_ms + (1000 if fault == "future posture" else -1000),
+                        fresh_until_unix_ms=now_ms + (0 if fault == "old posture" else 60000))
         if fault == "refused posture":
             artifact.update(accepted=False, refusal="subject_mismatch")
         if fault == "wrong posture":
@@ -74,11 +76,11 @@ def render(tmp_path, fault=None, *, site="east", prepared=False, report_changes=
             con.execute("CREATE TABLE canonical_observation_cycles "
                         "(cycle_id TEXT, status TEXT, updated_at TEXT, snapshot_json TEXT)")
             if fault != "empty":
-                ts = {"old cycle": OLD, "future cycle": FUTURE}.get(fault, NOW)
+                ts = {"old cycle": OLD, "future cycle": FUTURE}.get(fault, now)
                 snap = {"attention": {"class": "attention_required" if fault == "finding" else "display"}}
                 con.execute("INSERT INTO canonical_observation_cycles VALUES ('c1','closed',?,?)",
                             (ts, json.dumps(snap)))
-    subprocess.run([sys.executable, str(SCRIPT), "--site", site, "--out", str(out), "--now", NOW, "--no-tls",
+    subprocess.run([sys.executable, str(SCRIPT), "--site", site, "--out", str(out), "--now", now, "--no-tls",
                     "--attention-dir", str(tmp_path), "--posture-root", str(tmp_path),
                     "--saved-checks", str(tmp_path / "absent"), "--nightshift-db", str(db)],
                    env={"PATH": "/nonexistent"}, check=True, capture_output=True)
@@ -194,6 +196,53 @@ def test_expired_findings_are_only_historical(tmp_path):
     assert "private-note" not in raw + html and "private-delivery" not in raw + html
     with sqlite3.connect(tmp_path / "out/projection.sqlite") as con:
         assert not con.execute("SELECT * FROM current_attention").fetchall()
+
+
+@pytest.mark.parametrize("judgment", ["attention_required", "escalation_requested"])
+def test_closed_cycle_finding_survives_expiry_until_healthy_successor(tmp_path, judgment):
+    db = tmp_path / "nightshift.sqlite"
+    with sqlite3.connect(db) as con:
+        con.execute("CREATE TABLE canonical_observation_cycles "
+                    "(cycle_id TEXT, status TEXT, updated_at TEXT, snapshot_json TEXT)")
+        snapshot = json.dumps({"attention": {"class": judgment}})
+        con.execute("INSERT INTO canonical_observation_cycles VALUES ('failing','closed',?,?)",
+                    (NOW, snapshot))
+
+    headline, _ = render(tmp_path, prepared=True)
+    finding = f"Nightshift cycle failing is {judgment}"
+    assert headline["state"] == "attention"
+    assert headline["reason"] == finding
+
+    later = "2026-12-14T20:00:00Z"
+    headline, html = render(tmp_path, prepared=True, now=later)
+    cycles = json.loads((tmp_path / "out/status.json").read_text())["support"]["nightshift"]
+    assert cycles["last_closed"]["presentation"] == "STALE"
+    assert cycles["last_closed"]["updated_at"] == NOW
+    assert headline["state"] == "unknown"
+    assert "STALE" in headline["reason"]
+    historical = f"last known failing at {NOW}: {finding}"
+    assert historical in headline["observation_issues"]
+    assert historical in html.split("2. Support")[0]
+
+    with sqlite3.connect(db) as con:
+        snapshot = json.dumps({"attention": {"class": "display"}})
+        con.execute("INSERT INTO canonical_observation_cycles VALUES ('healthy','closed',?,?)",
+                    (later, snapshot))
+    headline, html = render(tmp_path, prepared=True, now=later)
+    cycles = json.loads((tmp_path / "out/status.json").read_text())["support"]["nightshift"]
+    assert cycles["last_closed"]["cycle_id"] == "healthy"
+    assert cycles["last_closed"]["presentation"] == "CURRENT"
+    assert headline["state"] == "attention_only_clear"
+    assert historical not in headline["observation_issues"] and historical not in html
+
+
+def test_stale_cycle_html_shows_last_known_time_and_status(tmp_path):
+    headline, html = render(tmp_path, "old cycle")
+    assert headline["state"] == "unknown"
+    cycle = html.split("Nightshift observation cycles", 1)[1].split(".</p>", 1)[0]
+    assert "STALE" in cycle
+    assert f"last known at {OLD}" in cycle
+    assert "status closed" in cycle
 
 
 def test_closed_cycle_can_still_require_attention(tmp_path):
