@@ -15,18 +15,24 @@ OBSERVED = "2026-12-14T17:59:30Z"
 
 
 class ActionCoverage(unittest.TestCase):
-    def render(self, status, observed=OBSERVED, **report_changes):
+    def render(self, status, observed=OBSERVED, rows=None, state_site=None, max_age=600, **report_changes):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             report = {
                 "schema": "constellation.attention_report.v1", "evaluated_at": OBSERVED,
                 "site": "test-site", "conditions": [], "inputs": [], "dry_run": False,
             }
+            db = root / "nightshift.sqlite"
+            report["inputs"] = [{"kind": "nightshift", "source": str(db), "status": "ok"}]
             report.update(report_changes)
             (root / "report.json").write_text(json.dumps(report))
-            (root / "state.json").write_text("{}")
-            db = root / "nightshift.sqlite"
-            if status:
+            (root / "state.json").write_text(json.dumps({"site": state_site or report["site"]}))
+            if rows:
+                with sqlite3.connect(db) as con:
+                    con.execute("CREATE TABLE canonical_observation_cycles "
+                                "(site TEXT, cycle_id TEXT, status TEXT, updated_at TEXT, snapshot_json TEXT)")
+                    con.executemany("INSERT INTO canonical_observation_cycles VALUES (?, ?, ?, ?, '{}')", rows)
+            elif status:
                 with sqlite3.connect(db) as con:
                     con.execute("CREATE TABLE canonical_observation_cycles "
                                 "(cycle_id TEXT, status TEXT, updated_at TEXT, snapshot_json TEXT)")
@@ -34,7 +40,7 @@ class ActionCoverage(unittest.TestCase):
                                 ("cycle-1", status, observed))
             out = root / "out"
             subprocess.run([sys.executable, str(RENDERER), "--out", str(out), "--now", NOW, "--no-tls",
-                            "--attention-dir", str(root), "--nightshift-db", str(db), "--report-max-age", "600",
+                            "--attention-dir", str(root), "--nightshift-db", str(db), "--report-max-age", str(max_age),
                             "--posture-root", str(root / "posture"), "--saved-checks", str(root / "checks")],
                            check=True, capture_output=True, env={"PATH": "/nonexistent"})
             return json.loads((out / "status.json").read_text()), (out / "index.html").read_text()
@@ -62,22 +68,79 @@ class ActionCoverage(unittest.TestCase):
         now = datetime.fromisoformat(NOW.replace("Z", "+00:00"))
         for case in vectors["cases"]:
             inputs, expected = case["in"], case["expect"]
-            # Monitor binds the underlying payload. This view receives a report,
-            # whose applicable vectors exercise the report's clock and judgment.
-            if not inputs["accepted"] or inputs["contradiction"]:
-                continue
             with self.subTest(case=case["id"]):
                 age = inputs["source_age_s"]
                 evaluated = None if age is None else (now - timedelta(seconds=age)).isoformat()
-                failing = inputs["judgment"] == "failing"
-                doc, html = self.render("closed", evaluated_at=evaluated,
-                                        conditions=[{"id": "condition", "active": True}] if failing else [])
-                self.assertEqual(doc["attention"]["report"]["current"],
-                                 expected["presentation"] == "CURRENT")
+                show = expected["may_show_payload"] is True
+                active = inputs["judgment"] == "failing" or not show
+                changes = dict(evaluated_at=evaluated, accepted=inputs["accepted"],
+                               refusal=inputs["refusal"], contradiction=inputs["contradiction"],
+                               conditions=[{"id": "active-marker", "active": active},
+                                           {"id": "pending-marker", "first_seen": evaluated or "unknown"}],
+                               inputs=[{"label": "input-marker", "kind": "estate", "status": "ok"}])
+                doc, html = self.render("closed", max_age=inputs["max_age_s"], **changes)
+                report = doc["attention"]["report"]
+                for key, marker, visible in [("active", "active-marker", active and show),
+                                             ("pending", "pending-marker", show),
+                                             ("inputs", "input-marker", show)]:
+                    self.assertEqual(bool(report[key]), visible, key)
+                    self.assertEqual(marker in json.dumps(doc), visible)
+                    if not visible or key != "pending":
+                        self.assertEqual(marker in html, visible)
+                self.assertEqual(report["presentation"], expected["presentation"])
+                self.assertEqual(report["current"], show)
+                if not show:
+                    self.assertIn(report["stale_reason"], html)
+                    self.assertNotIn("condition(s) pending", html)
+                    reason = inputs["refusal"] or inputs["contradiction"]
+                    if reason:
+                        self.assertIn(reason, report["stale_reason"])
+                    if expected["may_show_payload"] == "last-known-only":
+                        self.assertIn("last known at " + evaluated, html)
                 expected_state = ("attention_only_clear" if expected["may_show_healthy"] else
-                                  "attention" if expected["presentation"] == "CURRENT" else "unknown")
+                                  "attention" if show else "unknown")
                 self.assertEqual(doc["attention_state"]["state"], expected_state)
                 self.assertNotIn("All clear", html)
+
+    def test_site_vectors_isolate_nightshift_cycles(self):
+        vectors = json.loads(RENDERER.with_name("currentness-vectors.json").read_text())
+        for case in vectors["sites"]["vector"]:
+            b_time = OBSERVED if case["B"]["fresh"] else "2026-12-14T15:00:00Z"
+            rows = [("A", "A-closed", "closed", OBSERVED),
+                    ("B", "B-closed", "closed", OBSERVED),
+                    ("B", "B-open", "recovery_required", b_time)]
+            for site, expected in case["expect"].items():
+                with self.subTest(site=site, expected=expected):
+                    doc, html = self.render(None, rows=rows, site=site)
+                    ns = doc["support"]["nightshift"]
+                    self.assertEqual(ns["site"], site)
+                    self.assertIn("Site: <code>" + site + "</code>", html)
+                    self.assertEqual(ns["last_closed"]["cycle_id"], site + "-closed")
+                    self.assertTrue(ns["newest"]["cycle_id"].startswith(site + "-"))
+                    self.assertEqual(doc["attention_state"]["state"], {
+                        "clear": "attention_only_clear", "stale": "unknown", "failing": "attention",
+                    }[expected])
+                    self.assertEqual("unsettled" in ns, expected != "clear")
+                    self.assertNotIn("B-" if site == "A" else "A-", json.dumps(ns))
+
+    def test_report_expiry_is_exclusive(self):
+        doc, html = self.render("closed", fresh_until=NOW,
+                                conditions=[{"id": "expired-active", "active": True}])
+        report = doc["attention"]["report"]
+        self.assertEqual(report["presentation"], "STALE")
+        self.assertFalse(report["active"])
+        self.assertNotIn("Evaluator inputs", html)
+
+    def test_unbound_nightshift_store_is_refused(self):
+        doc, html = self.render("recovery_required", inputs=[{"kind": "nightshift", "source": "/other"}])
+        self.assertFalse(doc["support"]["nightshift"]["available"])
+        self.assertNotIn("recovery_required", html)
+
+    def test_report_state_site_mismatch_refuses_payload(self):
+        doc, html = self.render("closed", state_site="other",
+                                conditions=[{"id": "foreign-active", "active": True}])
+        self.assertEqual(doc["attention"]["report"]["presentation"], "REFUSED")
+        self.assertNotIn("foreign-active", json.dumps(doc) + html)
 
     def test_stale_or_future_nightshift_recovery_is_unknown(self):
         for observed in ("2026-12-14T15:00:00Z", "2026-12-14T20:00:00Z"):

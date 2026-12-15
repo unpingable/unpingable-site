@@ -19,6 +19,22 @@ constellation-telemetry-exporter.timer (60 s)
                                                       Grafana 127.0.0.1:3100
 ```
 
+## Status projection
+
+The status renderer selects closed, newest and unsettled Nightshift cycles for
+the current evaluator site. It filters a site column directly when present.
+The canonical Nightshift table has no site column. For that layout, the
+renderer requires matching report and evaluator state sites and exactly one
+Nightshift input whose `source` is the configured `--nightshift-db` path.
+A conflicting site in a cycle snapshot excludes that row. Use a separate
+canonical database per site. The renderer cannot detect untagged rows copied
+between databases.
+
+Only current evaluator reports contribute conditions and inputs to JSON,
+HTML or SQLite. A stale report shows its last known time. Refused and
+contradictory reports show the reason. A clear headline covers attention
+alone and excludes AG, Docket and observer liveness.
+
 ## Boundary rules
 
 - Metrics are counts, durations, sizes, timestamps, closed enums and bounded

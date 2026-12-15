@@ -146,6 +146,28 @@ def load_posture(a, now):
     }
 
 
+def report_presentation(report, state, now, evaluated, max_age):
+    site = report.get("site")
+    if not isinstance(site, str) or not site.strip():
+        return "REFUSED", "evaluator report has no site"
+    if state and state.get("site") != site:
+        return "REFUSED", "evaluator report and state have different sites"
+    if report.get("refusal") or report.get("accepted", True) is not True:
+        return "REFUSED", "evaluator report refused: %s" % (report.get("refusal") or "not accepted")
+    if report.get("contradiction"):
+        return "CONTRADICTORY", "evaluator report contradiction: %s" % report["contradiction"]
+    if evaluated is None:
+        return "UNKNOWN", "evaluator report has no source timestamp"
+    if evaluated > now:
+        return "CONTRADICTORY", "evaluator report evaluated_at is in the future"
+    expiry = parse_ts(report.get("fresh_until"))
+    if "fresh_until" in report and (expiry is None or expiry < evaluated):
+        return "CONTRADICTORY", "evaluator report has invalid fresh_until"
+    if now - evaluated > max_age or (expiry is not None and now >= expiry):
+        return "STALE", "evaluator report expired, last known at %s" % report["evaluated_at"]
+    return "CURRENT", None
+
+
 def load_attention(a, now):
     d = a.attention_dir
     report = read_json(os.path.join(d, "report.json"))
@@ -158,6 +180,20 @@ def load_attention(a, now):
         state = read_json(os.path.join(d, "state.json"))
     except Exception as e:
         state_err = "%s: %s" % (type(e).__name__, e)
+    presentation, reason = report_presentation(report, state, now, ev, a.report_max_age)
+    result = {
+        "available": True, "site": report.get("site"), "presentation": presentation,
+        "evaluated_at": report.get("evaluated_at"), "age_seconds": age(now, ev),
+        "current": presentation == "CURRENT", "stale_reason": reason,
+    }
+    if not result["current"]:
+        # Avoid projecting even partially parsed payload into JSON, HTML or SQLite.
+        return {**result, "active": [], "pending": [], "inputs": [], "unresolved_deliveries": None}
+
+    sources = [item.get("source") for item in report.get("inputs") or []
+               if item.get("kind") == "nightshift"]
+    result["nightshift_store_bound"] = bool(
+        state and state.get("site") == result["site"] and sources == [a.nightshift_db])
     scond = (state or {}).get("conditions") or {}
     rules = {r.get("id"): r for r in report.get("rules") or []}
     active, pending = [], []
@@ -186,16 +222,8 @@ def load_attention(a, now):
         "error": i.get("error"),
         "identity": i.get("identity") if isinstance(i.get("identity"), dict) else {},
     } for i in report.get("inputs") or []]
-    a_age = age(now, ev)
-    future = ev is not None and ev > now
-    stale = future or ev is None or now - ev > a.report_max_age
     return {
-        "available": True, "site": report.get("site"),
-        "evaluated_at": report.get("evaluated_at"), "age_seconds": a_age,
-        "current": not stale,
-        "stale_reason": ("evaluator report evaluated_at is in the future" if future else
-                         ("evaluator report has no source timestamp" if ev is None else
-                          "evaluator report is %s old (limit %s)" % (human(a_age), human(a.report_max_age)))) if stale else None,
+        **result,
         "policy_digest": report.get("attention_policy_digest"),
         "registry": report.get("registry"), "dry_run": bool(report.get("dry_run")),
         "active": active, "pending": pending, "inputs": inputs,
@@ -303,24 +331,37 @@ def load_saved_checks(a, now):
             "results": results}
 
 
-def load_nightshift(a, now):
+def load_nightshift(a, now, attention):
+    site = attention.get("site")
+    if not attention.get("current"):
+        return unavailable("no current evaluator site binding")
     path = a.nightshift_db
     if not os.path.exists(path):
         return unavailable("store not found")
     con = sqlite3.connect("file:%s?mode=ro" % path, uri=True, timeout=5)
     try:
         con.execute("PRAGMA query_only=1")
-        closed = con.execute(
-            "SELECT cycle_id, updated_at, snapshot_json FROM canonical_observation_cycles "
-            "WHERE status='closed' ORDER BY updated_at DESC LIMIT 1").fetchone()
-        newest = con.execute(
-            "SELECT cycle_id, status, updated_at, snapshot_json FROM canonical_observation_cycles "
-            "ORDER BY updated_at DESC LIMIT 1").fetchone()
+        con.execute("BEGIN")
+        columns = {row[1] for row in con.execute("PRAGMA table_info(canonical_observation_cycles)")}
+        if "site" in columns:
+            scope, params = "site = ?", (site,)
+        else:
+            # Canonical stores have no site column. Monitor's InputReport.source
+            # names the configured store for this site's local evaluator state.
+            if not attention.get("nightshift_store_bound"):
+                return unavailable("Nightshift store does not match the evaluator site binding")
+            scope, params = "COALESCE(json_extract(snapshot_json, '$.site'), ?) = ?", (site, site)
+
+        def latest(predicate):
+            return con.execute(
+                "SELECT cycle_id, status, updated_at, snapshot_json FROM canonical_observation_cycles "
+                f"WHERE {scope} AND {predicate} ORDER BY updated_at DESC, cycle_id LIMIT 1",
+                params).fetchone()
+
+        closed = latest("status='closed'")
+        newest = latest("1")
         # A newer closed cycle does not settle a different cycle's recovery.
-        unsettled = con.execute(
-            "SELECT cycle_id, status, updated_at FROM canonical_observation_cycles "
-            "WHERE status IN ('awaiting_ag_reconciliation', 'recovery_required') "
-            "ORDER BY updated_at DESC, cycle_id LIMIT 1").fetchone()
+        unsettled = latest("status IN ('awaiting_ag_reconciliation', 'recovery_required')")
     finally:
         con.close()
 
@@ -331,11 +372,11 @@ def load_nightshift(a, now):
         except Exception:
             return {"class": None, "reason_code": None}
 
-    out = {"available": True, "last_closed": None, "newest": None}
+    out = {"available": True, "site": site, "last_closed": None, "newest": None}
     if closed:
-        ts = parse_ts(closed[1])
-        out["last_closed"] = {"cycle_id": closed[0], "updated_at": closed[1],
-                              "age_seconds": age(now, ts), "attention": attn(closed[2]),
+        ts = parse_ts(closed[2])
+        out["last_closed"] = {"cycle_id": closed[0], "updated_at": closed[2],
+                              "age_seconds": age(now, ts), "attention": attn(closed[3]),
                               "current": ts is not None and 0 <= now - ts <= a.nightshift_max_age}
     if newest:
         out["newest"] = {"cycle_id": newest[0], "status": newest[1], "updated_at": newest[2],
@@ -414,7 +455,7 @@ def build_status(a, now):
     attention = guarded(load_attention, a, now)
     nqs = guarded(load_nq_status, a, now)
     saved = guarded(load_saved_checks, a, now)
-    ns = guarded(load_nightshift, a, now)
+    ns = guarded(load_nightshift, a, now, attention)
     unsettled = ns.get("unsettled")
     builds = guarded(load_builds, a, now)
     tls = guarded(load_tls, a, now)
@@ -537,9 +578,11 @@ def render_html(s):
         "unknown": ("warn", "Attention state unknown: %s." % st["reason"]),
     }[st["state"]]
     w('<p class="banner %s">%s</p>' % (cls, E(text)))
-    if att.get("available"):
-        w('<p class=mut>Evaluator report evaluated %s (%s ago)%s; %d condition(s) pending below their persistence bound.</p>' % (
-            E(att["evaluated_at"] or "?"), E(human(att["age_seconds"])),
+    if att.get("available") and not att["current"]:
+        w('<p class=warn>%s: %s</p>' % (E(att["presentation"]), E(att["stale_reason"])))
+    elif att.get("available"):
+        w('<p class=mut>Evaluator report for <code>%s</code> evaluated %s (%s ago)%s; %d condition(s) pending below their persistence bound.</p>' % (
+            E(att["site"]), E(att["evaluated_at"] or "?"), E(human(att["age_seconds"])),
             ", dry run" if att["dry_run"] else "", len(att["pending"])))
         if att["active"]:
             w('<div class=tw><table><tr><th>Severity<th>Condition<th>Since<th>Runbook</tr>')
@@ -608,6 +651,7 @@ def render_html(s):
     w("<h3>Nightshift observation cycles</h3>")
     ns = sup["nightshift"]
     if ns.get("available"):
+        w("<p>Site: <code>%s</code></p>" % E(ns["site"]))
         lc = ns["last_closed"]
         if lc:
             w("<p>Last closed cycle: %s ago (%s)%s; attention class <code>%s</code> / <code>%s</code>.</p>" % (
@@ -621,7 +665,7 @@ def render_html(s):
             w("<p class=mut>Newest cycle: status %s, %s ago.</p>" % (E(nw["status"]), E(human(nw["age_seconds"]))))
     else:
         w(_na(ns))
-    if att.get("available"):
+    if att.get("current"):
         w("<h3>Evaluator inputs</h3><div class=tw><table><tr><th>Input<th>Kind<th>Currentness<th>Note</tr>")
         for i in att["inputs"]:
             c5 = "ok" if i["status"] == "ok" else "warn"
