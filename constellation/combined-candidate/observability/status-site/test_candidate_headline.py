@@ -1,0 +1,204 @@
+"""Run the renderer with one missing or noncurrent input at a time."""
+import json
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+
+import pytest
+
+
+SCRIPT = Path(__file__).with_name("render_status.py")
+FIXTURES = SCRIPT.parent
+NOW = "2026-12-14T18:00:00Z"
+OLD = "2026-12-14T12:00:00Z"
+FUTURE = "2026-12-14T19:00:00Z"
+
+
+def render(tmp_path, fault=None, *, site="east", prepared=False):
+    out = tmp_path / "out"
+    db = tmp_path / "nightshift.sqlite"
+    source = {"kind": "nightshift", "label": "cycles", "status": "ok", "source": str(db)}
+    report = dict(schema="constellation.attention_report.v1", site=site, evaluated_at=NOW,
+                  conditions=[], inputs=[source], dry_run=False, exit_class="clean", exit_code=0)
+    if fault == "missing conditions":
+        del report["conditions"]
+    if fault == "old report":
+        report["evaluated_at"] = OLD
+    if fault == "expired input":
+        source["identity"] = {"fresh_until": NOW}
+    if fault == "refused input":
+        source["status"] = "refused"
+    if fault == "missing input":
+        report["inputs"] = []
+    if fault == "pending":
+        report["conditions"] = [dict(id="p", first_seen=NOW, active=False)]
+    if fault == "unresolved":
+        report["unresolved_deliveries"] = [{}]
+    if fault == "wrong path":
+        source["source"] += ".other"
+    if fault == "duplicate":
+        report["inputs"].append(source)
+    if fault == "wrong site":
+        report["site"] = "west"
+    if fault != "report":
+        (tmp_path / "report.json").write_text(json.dumps(report))
+    if fault != "state":
+        (tmp_path / "state.json").write_text(json.dumps({"site": report["site"]}))
+    if fault != "posture":
+        pointer = dict(schema="constellation.status_current_pointer.v1", artifact_id="sha256:" + "a" * 64)
+        (tmp_path / "CURRENT").write_text(json.dumps(pointer))
+        (tmp_path / "objects").mkdir()
+        now = 1797271200000  # 2026-12-14T18:00:00Z
+        artifact = dict(schema="constellation.status_artifact.v1", aggregate_state="healthy",
+                        generated_at_unix_ms=now + (1000 if fault == "future posture" else -1000),
+                        fresh_until_unix_ms=now + (0 if fault == "old posture" else 60000))
+        if fault == "refused posture":
+            artifact.update(accepted=False, refusal="subject_mismatch")
+        if fault == "wrong posture":
+            artifact.update(site="west")
+        (tmp_path / "objects" / ("a" * 64 + ".json")).write_text(json.dumps(artifact))
+    if fault == "old saved source":
+        checks = dict(schema="nq-ops.saved-check-run.v1", generated_at=NOW,
+                      results=[dict(reference="r", source_observed_at=OLD, outcome="passed")])
+        (tmp_path / "absent").write_text(json.dumps(checks))
+    if fault == "read error":
+        db.write_bytes(b"unreadable SQLite")
+    elif not prepared and fault != "store":
+        with sqlite3.connect(db) as con:
+            con.execute("CREATE TABLE canonical_observation_cycles "
+                        "(cycle_id TEXT, status TEXT, updated_at TEXT, snapshot_json TEXT)")
+            if fault != "empty":
+                ts = {"old cycle": OLD, "future cycle": FUTURE}.get(fault, NOW)
+                snap = {"attention": {"class": "attention_required" if fault == "finding" else "display"}}
+                con.execute("INSERT INTO canonical_observation_cycles VALUES ('c1','closed',?,?)",
+                            (ts, json.dumps(snap)))
+    subprocess.run([sys.executable, str(SCRIPT), "--site", site, "--out", str(out), "--now", NOW, "--no-tls",
+                    "--attention-dir", str(tmp_path), "--posture-root", str(tmp_path),
+                    "--saved-checks", str(tmp_path / "absent"), "--nightshift-db", str(db)],
+                   env={"PATH": "/nonexistent"}, check=True, capture_output=True)
+    return json.loads((out / "status.json").read_text())["attention_state"], (out / "index.html").read_text()
+
+
+@pytest.mark.parametrize("fault,reason", [
+    ("missing conditions", "conditions"), ("refused posture", "subject_mismatch"),
+    ("wrong posture", "site"), ("refused input", "refused"), ("missing input", "input"),
+    ("pending", "pending"), ("unresolved", "unresolved"),
+    ("store", "Nightshift"), ("empty", "Nightshift"), ("read error", "Nightshift"),
+    ("wrong path", "Nightshift"), ("duplicate", "Nightshift"), ("old cycle", "Nightshift"),
+    ("future cycle", "Nightshift"), ("state", "state"), ("wrong site", "site"),
+    ("report", "report"), ("old report", "report"), ("expired input", "input"),
+    ("posture", "posture"), ("old posture", "fresh_until"), ("future posture", "future"),
+])
+def test_gap_prevents_clear(tmp_path, fault, reason):
+    headline, html = render(tmp_path, fault)
+    assert headline["state"] == "unknown"
+    assert reason in headline["reason"]
+    assert reason in html.split("2. Support")[0]
+
+
+def test_closed_cycle_can_still_require_attention(tmp_path):
+    headline, html = render(tmp_path, "finding")
+    assert headline["state"] == "attention"
+    assert "attention_required" in headline["reason"]
+
+
+def test_clean_required_inputs_with_advisories_beside_headline(tmp_path):
+    headline, html = render(tmp_path)
+    assert headline["state"] == "attention_only_clear"
+    banner = html.split('id=attention>')[1].split("Evaluator report for")[0]
+    for label in ("NQ status", "Saved checks", "Builds", "TLS"):
+        assert label in banner
+        assert label in " ".join(headline["advisories"])
+
+
+@pytest.mark.parametrize("state", ["missing", "empty", "blank", "unreadable", "invalid"])
+def test_state_is_mandatory_for_payload(tmp_path, state):
+    marker = "foreign-condition"
+    report = dict(schema="constellation.attention_report.v1", site="east", evaluated_at=NOW,
+                  conditions=[dict(id=marker, active=True)], inputs=[dict(label="foreign-input")])
+    (tmp_path / "report.json").write_text(json.dumps(report))
+    path = tmp_path / "state.json"
+    if state == "unreadable":
+        path.mkdir()
+    elif state != "missing":
+        path.write_text({"empty": "{}", "blank": "", "invalid": "[]"}[state])
+    out = tmp_path / "out"
+    subprocess.run([sys.executable, str(SCRIPT), "--site", "east", "--out", str(out), "--now", NOW, "--no-tls",
+                    "--attention-dir", str(tmp_path), "--posture-root", str(tmp_path),
+                    "--saved-checks", str(tmp_path / "absent"), "--nightshift-db", str(tmp_path / "db")],
+                   env={"PATH": "/nonexistent"}, check=True, capture_output=True)
+    raw = (out / "status.json").read_text()
+    doc = json.loads(raw)
+    assert doc["attention"]["report"]["presentation"] == "REFUSED"
+    assert doc["attention_state"]["state"] == "unknown"
+    for payload in (raw, (out / "index.html").read_text()):
+        assert marker not in payload and "foreign-input" not in payload
+
+
+def test_renderer_refuses_missing_site(tmp_path):
+    result = subprocess.run([sys.executable, str(SCRIPT), "--no-tls", "--out", str(tmp_path),
+                             "--attention-dir", str(tmp_path), "--posture-root", str(tmp_path),
+                             "--saved-checks", str(tmp_path / "absent"), "--nightshift-db", str(tmp_path / "db")],
+                            env={"PATH": "/nonexistent"}, capture_output=True)
+    assert result.returncode != 0 and b"--site" in result.stderr
+    assert not (tmp_path / "status.json").exists()
+
+
+@pytest.mark.parametrize("production", [True, False], ids=["canonical", "projection"])
+@pytest.mark.parametrize("untagged", [True, False])
+def test_site_vectors_without_site_column(tmp_path, production, untagged):
+    vectors = json.loads((FIXTURES / "currentness-vectors.json").read_text())
+    for index, case in enumerate(vectors["sites"]["vector"]):
+        for site, expected in case["expect"].items():
+            root = tmp_path / str(index) / site
+            root.mkdir(parents=True)
+            db = root / "nightshift.sqlite"
+            with sqlite3.connect(db) as con:
+                if production:
+                    con.executescript((FIXTURES / "nightshift-schema.sql").read_text())
+                    con.execute("PRAGMA foreign_keys=ON")
+                else:
+                    con.execute("CREATE TABLE canonical_observation_cycles "
+                                "(cycle_id TEXT, status TEXT, updated_at TEXT, snapshot_json TEXT)")
+
+                def insert(owner, name, status, timestamp):
+                    snapshot = {"attention": {"class": "display"}}
+                    if owner is not None:
+                        snapshot["site"] = owner
+                    if production:
+                        con.execute("INSERT INTO canonical_recurrence_slots VALUES (?,?,?,'{}','d',?)",
+                                    (name, name, status, timestamp))
+                        con.execute("INSERT INTO canonical_observation_cycles VALUES (?,?,1,?,'d',?,?)",
+                                    (name, name, status, json.dumps(snapshot), timestamp))
+                    else:
+                        con.execute("INSERT INTO canonical_observation_cycles VALUES (?,?,?,?)",
+                                    (name, status, timestamp, json.dumps(snapshot)))
+
+                # One store per site. Only the local rows may lack identity.
+                owner = None if untagged else site
+                insert(owner, site + "-closed", "closed", "2026-12-14T17:59:00Z")
+                insert("B" if site == "A" else "A", "foreign-closed", "closed", NOW)
+                insert("B" if site == "A" else "A", "foreign-open", "recovery_required", NOW)
+                if site == "B":
+                    insert(owner, "B-open", "recovery_required",
+                           "2026-12-14T17:59:30Z" if case["B"]["fresh"] else OLD)
+
+            headline, html = render(root, site=site, prepared=True)
+            doc = json.loads((root / "out/status.json").read_text())
+            ns = doc["support"]["nightshift"]
+            assert doc["attention"]["report"]["nightshift_store_bound"]
+            assert ns["site"] == site
+            assert ns["last_closed"]["cycle_id"] == site + "-closed"
+            assert ns["newest"]["cycle_id"] == ("B-open" if expected == "failing" else site + "-closed")
+            assert ("unsettled" in ns) == (site == "B")
+            assert "foreign-" not in json.dumps(doc) + html
+            assert headline["state"] == {"clear": "attention_only_clear", "stale": "unknown",
+                                         "failing": "attention"}[expected]
+
+
+def test_fresh_saved_run_with_old_source_warns_beside_headline(tmp_path):
+    headline, html = render(tmp_path, "old saved source")
+    assert headline["state"] == "attention_only_clear"
+    assert "Saved checks missing or noncurrent" in headline["advisories"]
+    assert "Saved checks missing or noncurrent" in html.split("Evaluator report for")[0]

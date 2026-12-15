@@ -21,27 +21,38 @@ class ActionCoverage(unittest.TestCase):
             report = {
                 "schema": "constellation.attention_report.v1", "evaluated_at": OBSERVED,
                 "site": "test-site", "conditions": [], "inputs": [], "dry_run": False,
+                "exit_class": "clean", "exit_code": 0,
             }
             db = root / "nightshift.sqlite"
             report["inputs"] = [{"kind": "nightshift", "source": str(db), "status": "ok"}]
+            if "input_label" in report_changes:
+                report["inputs"][0]["label"] = report_changes.pop("input_label")
             report.update(report_changes)
+            (root / "objects").mkdir()
+            (root / "CURRENT").write_text(json.dumps(dict(
+                schema="constellation.status_current_pointer.v1", artifact_id="sha256:" + "a" * 64)))
+            (root / "objects" / ("a" * 64 + ".json")).write_text(json.dumps(dict(
+                schema="constellation.status_artifact.v1", aggregate_state="healthy",
+                generated_at_unix_ms=1797271199000, fresh_until_unix_ms=1797271260000)))
+            snap = json.dumps({"attention": {"class": "display"}})
             (root / "report.json").write_text(json.dumps(report))
             (root / "state.json").write_text(json.dumps({"site": state_site or report["site"]}))
             if rows:
                 with sqlite3.connect(db) as con:
                     con.execute("CREATE TABLE canonical_observation_cycles "
                                 "(site TEXT, cycle_id TEXT, status TEXT, updated_at TEXT, snapshot_json TEXT)")
-                    con.executemany("INSERT INTO canonical_observation_cycles VALUES (?, ?, ?, ?, '{}')", rows)
+                    con.executemany("INSERT INTO canonical_observation_cycles VALUES (?, ?, ?, ?, ?)",
+                                    [(*row, snap) for row in rows])
             elif status:
                 with sqlite3.connect(db) as con:
                     con.execute("CREATE TABLE canonical_observation_cycles "
                                 "(cycle_id TEXT, status TEXT, updated_at TEXT, snapshot_json TEXT)")
-                    con.execute("INSERT INTO canonical_observation_cycles VALUES (?, ?, ?, '{}')",
-                                ("cycle-1", status, observed))
+                    con.execute("INSERT INTO canonical_observation_cycles VALUES (?, ?, ?, ?)",
+                                ("cycle-1", status, observed, snap))
             out = root / "out"
-            subprocess.run([sys.executable, str(RENDERER), "--out", str(out), "--now", NOW, "--no-tls",
+            subprocess.run([sys.executable, str(RENDERER), "--site", report["site"], "--out", str(out), "--now", NOW, "--no-tls",
                             "--attention-dir", str(root), "--nightshift-db", str(db), "--report-max-age", str(max_age),
-                            "--posture-root", str(root / "posture"), "--saved-checks", str(root / "checks")],
+                            "--posture-root", str(root), "--saved-checks", str(root / "checks")],
                            check=True, capture_output=True, env={"PATH": "/nonexistent"})
             return json.loads((out / "status.json").read_text()), (out / "index.html").read_text()
 
@@ -57,8 +68,9 @@ class ActionCoverage(unittest.TestCase):
         for status in (None, "closed"):
             with self.subTest(status=status):
                 doc, html = self.render(status)
-                self.assertEqual(doc["attention_state"]["state"], "attention_only_clear")
-                self.assertIn("AG, Docket", html)
+                self.assertEqual(doc["attention_state"]["state"], "attention_only_clear" if status else "unknown")
+                if status:
+                    self.assertIn("AG, Docket", html)
                 self.assertNotIn("All clear", html)
 
     def test_attention_report_currentness_vectors(self):
@@ -76,12 +88,12 @@ class ActionCoverage(unittest.TestCase):
                 changes = dict(evaluated_at=evaluated, accepted=inputs["accepted"],
                                refusal=inputs["refusal"], contradiction=inputs["contradiction"],
                                conditions=[{"id": "active-marker", "active": active},
-                                           {"id": "pending-marker", "first_seen": evaluated or "unknown"}],
-                               inputs=[{"label": "input-marker", "kind": "estate", "status": "ok"}])
+                                           {"id": "pending-marker", "first_seen": (evaluated or "unknown") if active else None}],
+                               input_label="input-marker")
                 doc, html = self.render("closed", max_age=inputs["max_age_s"], **changes)
                 report = doc["attention"]["report"]
                 for key, marker, visible in [("active", "active-marker", active and show),
-                                             ("pending", "pending-marker", show),
+                                             ("pending", "pending-marker", active and show),
                                              ("inputs", "input-marker", show)]:
                     self.assertEqual(bool(report[key]), visible, key)
                     self.assertEqual(marker in json.dumps(doc), visible)

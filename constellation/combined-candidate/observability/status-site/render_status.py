@@ -121,9 +121,15 @@ def load_posture(a, now):
     obj = read_json(os.path.join(root, "objects", hexid + ".json"), 1024 * 1024)
     if obj.get("schema") != "constellation.status_artifact.v1":
         return unavailable("artifact has unexpected schema %r" % obj.get("schema"))
+    if obj.get("site", a.site) != a.site:
+        return unavailable("posture artifact site differs from configured site")
+    if obj.get("refusal") or obj.get("accepted", True) is not True:
+        return unavailable("posture refused: %s" % (obj.get("refusal") or "not accepted"))
+    if obj.get("contradiction"):
+        return unavailable("posture contradiction: %s" % obj["contradiction"])
     gen = obj.get("generated_at_unix_ms")
     fresh = obj.get("fresh_until_unix_ms")
-    if not isinstance(gen, int) or not isinstance(fresh, int):
+    if type(gen) is not int or type(fresh) is not int or fresh < gen:
         return unavailable("artifact lacks generated_at/fresh_until")
     comps = []
     for c in obj.get("components") or []:
@@ -132,7 +138,8 @@ def load_posture(a, now):
             "reason": c.get("reason"), "display_name": c.get("display_name"),
             "detail": c.get("detail") if isinstance(c.get("detail"), (str, type(None))) else json.dumps(c["detail"])[:200],
         })
-    is_fresh = now * 1000 <= fresh
+    future = gen > now * 1000
+    is_fresh = not future and now * 1000 < fresh
     return {
         "available": True, "artifact_id": aid,
         "aggregate_state": obj.get("aggregate_state"),
@@ -142,15 +149,20 @@ def load_posture(a, now):
         "projection_generation": obj.get("projection_generation"),
         "policy_digest": obj.get("policy_digest"),
         "components": comps,
-        "stale_reason": None if is_fresh else "status artifact is past fresh_until (%s)" % iso(fresh / 1000),
+        "stale_reason": ("status artifact generated_at is in the future (%s)" % iso(gen / 1000)) if future else
+                        (None if is_fresh else "status artifact is past fresh_until (%s)" % iso(fresh / 1000)),
     }
 
 
-def report_presentation(report, state, now, evaluated, max_age):
+def report_presentation(report, state, now, evaluated, max_age, expected_site):
     site = report.get("site")
     if not isinstance(site, str) or not site.strip():
         return "REFUSED", "evaluator report has no site"
-    if state and state.get("site") != site:
+    if site != expected_site:
+        return "REFUSED", "evaluator report site differs from configured site"
+    if not isinstance(state, dict) or not state.get("site"):
+        return "REFUSED", "missing or invalid evaluator state site"
+    if state.get("site") != site:
         return "REFUSED", "evaluator report and state have different sites"
     if report.get("refusal") or report.get("accepted", True) is not True:
         return "REFUSED", "evaluator report refused: %s" % (report.get("refusal") or "not accepted")
@@ -174,13 +186,11 @@ def load_attention(a, now):
     if report.get("schema") != "constellation.attention_report.v1":
         return unavailable("report.json has unexpected schema %r" % report.get("schema"))
     ev = parse_ts(report.get("evaluated_at"))
-    state = None
-    state_err = None
     try:
         state = read_json(os.path.join(d, "state.json"))
-    except Exception as e:
-        state_err = "%s: %s" % (type(e).__name__, e)
-    presentation, reason = report_presentation(report, state, now, ev, a.report_max_age)
+    except (OSError, ValueError):
+        state = None  # Missing or unreadable state refuses the entire report below.
+    presentation, reason = report_presentation(report, state, now, ev, a.report_max_age, a.site)
     result = {
         "available": True, "site": report.get("site"), "presentation": presentation,
         "evaluated_at": report.get("evaluated_at"), "age_seconds": age(now, ev),
@@ -190,11 +200,12 @@ def load_attention(a, now):
         # Avoid projecting even partially parsed payload into JSON, HTML or SQLite.
         return {**result, "active": [], "pending": [], "inputs": [], "unresolved_deliveries": None}
 
+    if not isinstance(report.get("conditions"), list):
+        return unavailable("evaluator report lacks a valid conditions list")
     sources = [item.get("source") for item in report.get("inputs") or []
                if item.get("kind") == "nightshift"]
-    result["nightshift_store_bound"] = bool(
-        state and state.get("site") == result["site"] and sources == [a.nightshift_db])
-    scond = (state or {}).get("conditions") or {}
+    result["nightshift_store_bound"] = sources == [a.nightshift_db]
+    scond = state.get("conditions") or {}
     rules = {r.get("id"): r for r in report.get("rules") or []}
     active, pending = [], []
     for c in report.get("conditions") or []:
@@ -222,14 +233,35 @@ def load_attention(a, now):
         "error": i.get("error"),
         "identity": i.get("identity") if isinstance(i.get("identity"), dict) else {},
     } for i in report.get("inputs") or []]
+    until = ev + a.report_max_age
+    if "fresh_until" in report:
+        until = min(until, parse_ts(report["fresh_until"]))
+    lifetime_error = None
+    for item in inputs:
+        identity = item['identity']
+        generated = parse_ts(identity.get('generated_at'))
+        fresh_until = parse_ts(identity.get('fresh_until'))
+        if (('generated_at' in identity and (generated is None or generated > now)) or
+                ('fresh_until' in identity and (fresh_until is None or
+                    (generated is not None and fresh_until < generated))) or
+                ('current' in identity and identity['current'] is not True)):
+            lifetime_error = 'evaluator input %s has invalid or noncurrent lifetime evidence' % item['label']
+        if fresh_until is not None:
+            until = min(until, fresh_until)
+            if now >= fresh_until:
+                lifetime_error = 'evaluator input %s declared lifetime expired' % item['label']
     return {
         **result,
+        "current_until": iso(until) if lifetime_error is None else None,
+        "lifetime_issue": lifetime_error,
         "policy_digest": report.get("attention_policy_digest"),
-        "registry": report.get("registry"), "dry_run": bool(report.get("dry_run")),
+        "registry": report.get("registry"), "dry_run": report.get("dry_run"),
+        "exit_class": report.get("exit_class"), "exit_code": report.get("exit_code"),
         "active": active, "pending": pending, "inputs": inputs,
+        "maintenance": report.get("maintenance") or {},
         "unresolved_deliveries": len(report.get("unresolved_deliveries") or []),
-        "state_updated_at": iso((state or {}).get("updated_at")) if isinstance((state or {}).get("updated_at"), int) else None,
-        "state_error": state_err,
+        "state_updated_at": iso(state["updated_at"]) if isinstance(state.get("updated_at"), int) else None,
+        "state_error": None,
     }
 
 
@@ -281,7 +313,7 @@ def load_nq_status(a, now):
                 "state": st if st in ("present", "explicitly_absent") else (st or "unknown"),
                 "summary": r.get("summary"),
                 "observed_at": observed, "observed_age_seconds": age(now, ts),
-                "stale": ts is None or (now - ts) > a.watcher_max_age,
+                "stale": ts is None or not 0 <= now - ts <= a.watcher_max_age,
                 "detector_digest": (e.get("detector") or {}).get("digest"),
                 "profile_digest": ((e.get("profile") or {}).get("profile_digest")),
                 "report_digest": (ev0[0].get("report_digest") if ev0 else None),
@@ -324,7 +356,7 @@ def load_saved_checks(a, now):
             "target": r.get("target"), "source_observed_at": r.get("source_observed_at"),
             "outcome": r.get("outcome"), "refusal_reason": r.get("refusal_reason"),
             "rc": r.get("rc"), "definition_digest": digest, "digest_note": dnote})
-    stale = g_age is None or g_age > a.saved_max_age
+    stale = gen is None or gen > now or g_age > a.saved_max_age
     return {"available": True, "run_id": doc.get("run_id"), "generated_at": doc.get("generated_at"),
             "age_seconds": g_age, "current": not stale,
             "stale_reason": ("saved-check run is %s old (limit %s)" % (human(g_age), human(a.saved_max_age))) if stale else None,
@@ -335,6 +367,8 @@ def load_nightshift(a, now, attention):
     site = attention.get("site")
     if not attention.get("current"):
         return unavailable("no current evaluator site binding")
+    if not attention.get("nightshift_store_bound"):
+        return unavailable("Nightshift requires one matching evaluator store source")
     path = a.nightshift_db
     if not os.path.exists(path):
         return unavailable("store not found")
@@ -346,11 +380,10 @@ def load_nightshift(a, now, attention):
         if "site" in columns:
             scope, params = "site = ?", (site,)
         else:
-            # Canonical stores have no site column. Monitor's InputReport.source
-            # names the configured store for this site's local evaluator state.
-            if not attention.get("nightshift_store_bound"):
-                return unavailable("Nightshift store does not match the evaluator site binding")
-            scope, params = "COALESCE(json_extract(snapshot_json, '$.site'), ?) = ?", (site, site)
+            # Untagged rows inherit the dedicated store's verified site.
+            scope = ("CASE WHEN json_valid(snapshot_json) THEN "
+                     "COALESCE(json_extract(snapshot_json, '$.site'), ?) = ? ELSE 1 END")
+            params = (site, site)
 
         def latest(predicate):
             return con.execute(
@@ -450,6 +483,36 @@ def load_tls(a, now):
 
 # ---------------------------------------------------------------- assembly
 
+def advisory_gaps(a, now, nqs, saved, builds, tls):
+    gaps = []
+    for name, item in (("NQ status", nqs), ("Saved checks", saved), ("Builds", builds), ("TLS", tls)):
+        if not item.get("available"):
+            gaps.append("%s unavailable: %s" % (name, item["reason"]))
+    if nqs.get("available"):
+        generated = parse_ts(nqs.get("generated_at"))
+        if generated is None or not 0 <= now - generated <= a.watcher_max_age:
+            gaps.append("NQ status snapshot is not current")
+        if not nqs["watchers"] or not nqs["store"]:
+            gaps.append("NQ status lacks watcher or database evidence")
+        elif any(not w["evaluations"] or any(e["stale"] for e in w["evaluations"]) for w in nqs["watchers"]):
+            gaps.append("NQ status has noncurrent evaluations")
+    if saved.get("available"):
+        observed = [parse_ts(r["source_observed_at"]) for r in saved["results"]]
+        if not saved["current"] or not observed or any(
+                ts is None or not 0 <= now - ts <= a.saved_max_age for ts in observed):
+            gaps.append("Saved checks missing or noncurrent")
+        elif any(r["refusal_reason"] or not r["definition_digest"] for r in saved["results"]):
+            gaps.append("Saved checks have refusals or missing definitions")
+    if builds.get("available"):
+        missing = sorted({name for group in ("binaries", "packages")
+                          for name, item in builds[group].items() if not item["available"]})
+        if missing:
+            gaps.append("Builds unavailable: " + ", ".join(missing))
+    if tls.get("available") and tls["days_remaining"] < 0:
+        gaps.append("TLS certificate expired")
+    return gaps
+
+
 def build_status(a, now):
     posture = guarded(load_posture, a, now)
     attention = guarded(load_attention, a, now)
@@ -460,16 +523,65 @@ def build_status(a, now):
     builds = guarded(load_builds, a, now)
     tls = guarded(load_tls, a, now)
 
-    if unsettled and unsettled["current"]:
-        state, why = "attention", "Nightshift cycle %s is %s" % (unsettled["cycle_id"], unsettled["status"])
-    elif not attention.get("available"):
-        state, why = "unknown", "evaluator report unavailable: " + attention["reason"]
+    issues = []
+    if not attention.get("available"):
+        issues.append("evaluator report unavailable: " + attention["reason"])
     elif not attention["current"]:
-        state, why = "unknown", attention["stale_reason"]
-    elif attention["active"]:
+        issues.append(attention["stale_reason"])
+    else:
+        if attention.get('lifetime_issue'):
+            issues.append(attention['lifetime_issue'])
+        if attention["exit_class"] != "clean" or attention["exit_code"] != 0:
+            issues.append("evaluator exit_class=%s (exit_code=%s)" %
+                          (attention["exit_class"], attention["exit_code"]))
+        if attention["dry_run"] is not False:
+            issues.append("evaluator report is a dry run or lacks a non-dry-run declaration")
+        if attention["pending"]:
+            issues.append("evaluator has pending conditions")
+        if attention["unresolved_deliveries"]:
+            issues.append("evaluator has unresolved deliveries")
+        if not attention["inputs"]:
+            issues.append("evaluator report has no input currentness evidence")
+        for item in attention["inputs"]:
+            if item["status"] != "ok":
+                issues.append("evaluator input %s is %s" % (item["label"], item["status"]))
+    if not posture.get("available"):
+        issues.append("host posture unavailable: " + posture["reason"])
+    else:
+        if not posture["fresh"]:
+            issues.append(posture["stale_reason"])
+        if posture["aggregate_state"] != "healthy":
+            issues.append("host posture aggregate is %s" % posture["aggregate_state"])
+
+    closed = ns.get("last_closed")
+    newest = ns.get("newest")
+    finding = None
+    if not ns.get("available"):
+        issues.append("Nightshift unavailable: " + ns["reason"])
+    elif not closed:
+        issues.append("Nightshift has no closed cycle for this site")
+    elif not closed["current"]:
+        issues.append("Nightshift last closed cycle is stale or has an invalid source time")
+    else:
+        judgment = closed["attention"]["class"]
+        if judgment in ("attention_required", "escalation_requested"):
+            finding = "Nightshift cycle %s is %s" % (closed["cycle_id"], judgment)
+        elif judgment != "display":
+            issues.append("Nightshift closed cycle lacks a recognized attention class")
+    if newest and newest["status"] != "closed":
+        issues.append("Nightshift newest cycle is %s" % newest["status"])
+    if unsettled and not unsettled["current"]:
+        issues.append("Nightshift cycle %s has noncurrent recovery evidence" % unsettled["cycle_id"])
+
+    # Independent active findings survive reduced observation confidence.
+    if attention.get("available") and attention["current"] and attention["active"]:
         state, why = "attention", "%d active condition(s)" % len(attention["active"])
-    elif unsettled:
-        state, why = "unknown", "Nightshift cycle %s has noncurrent recovery evidence" % unsettled["cycle_id"]
+    elif unsettled and unsettled["current"]:
+        state, why = "attention", "Nightshift cycle %s is %s" % (unsettled["cycle_id"], unsettled["status"])
+    elif finding:
+        state, why = "attention", finding
+    elif issues:
+        state, why = "unknown", "; ".join(issues)
     else:
         state, why = "attention_only_clear", ATTENTION_ONLY
 
@@ -494,7 +606,8 @@ def build_status(a, now):
         "schema": SCHEMA, "rendered_at": iso(now), "rendered_at_unix": int(now),
         "refresh_seconds": 300,
         "notice": "Projection, not authority: a stale or missing page is an interface failure, not a change in product truth.",
-        "attention_state": {"state": state, "reason": why},
+        "attention_state": {"state": state, "reason": why, "observation_issues": issues,
+                            "advisories": advisory_gaps(a, now, nqs, saved, builds, tls)},
         "attention": {"report": attention, "host_posture": posture},
         "support": {"watchers": nqs, "saved_checks": saved, "nightshift": ns},
         "provenance": prov,
@@ -578,6 +691,10 @@ def render_html(s):
         "unknown": ("warn", "Attention state unknown: %s." % st["reason"]),
     }[st["state"]]
     w('<p class="banner %s">%s</p>' % (cls, E(text)))
+    if st.get("observation_issues") and st["state"] == "attention":
+        w('<p class=warn>Observation confidence reduced: %s</p>' % E("; ".join(st["observation_issues"])))
+    for advisory in st.get("advisories", []):
+        w('<p class=warn>Advisory: %s</p>' % E(advisory))
     if att.get("available") and not att["current"]:
         w('<p class=warn>%s: %s</p>' % (E(att["presentation"]), E(att["stale_reason"])))
     elif att.get("available"):
@@ -604,7 +721,7 @@ def render_html(s):
         c2 = {"healthy": "ok", "degraded": "bad", "unknown": "warn"}.get(hp["aggregate_state"], "warn")
         w('<p>Aggregate: <strong class="%s">%s</strong>, generated %s (%s ago)%s.</p>' % (
             c2, E(str(hp["aggregate_state"])), E(hp["generated_at"]), E(human(hp["age_seconds"])),
-            "" if hp["fresh"] else ' <span class=warn>(past fresh_until %s: stale)</span>' % E(hp["fresh_until"])))
+            "" if hp["fresh"] else ' <span class=warn>(%s)</span>' % E(hp["stale_reason"])))
         if hp["components"]:
             w("<div class=tw><table><tr><th>Component<th>State<th>Mode<th>Note</tr>")
             for c in hp["components"]:
@@ -800,6 +917,7 @@ def write_atomic(dirpath, name, data, mode=0o644):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--site", action="append", help="single configured evaluator site")
     ap.add_argument("--out", default="/var/www/constellation-status")
     ap.add_argument("--posture-root", default="/var/lib/constellation-host-posture/status")
     ap.add_argument("--nq-config", default="/etc/nq/nqd-ops.toml")
@@ -818,6 +936,9 @@ def main(argv=None):
     ap.add_argument("--nightshift-max-age", type=int, default=3600)
     ap.add_argument("--now", default=None, help="RFC3339 override (tests)")
     a = ap.parse_args(argv)
+    if not a.site or len(a.site) != 1 or not a.site[0].strip():
+        ap.error("status rendering requires exactly one explicit --site")
+    a.site = a.site[0]
     now = parse_ts(a.now) if a.now else dt.datetime.now(dt.timezone.utc).timestamp()
     if now is None:
         ap.error("--now is not RFC3339")

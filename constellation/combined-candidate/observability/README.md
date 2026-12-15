@@ -21,6 +21,37 @@ constellation-telemetry-exporter.timer (60 s)
 
 ## Status projection
 
+The example service uses `--site reference`. Set it to the exact site in
+the installed evaluator configuration, for example `daytwo` for the
+day-two runbook. Keep the evaluator, writer and `--nightshift-db` on the
+same dedicated database. A profile without Nightshift cannot clear.
+The example unit disables TLS probing.
+
+**Attention-only clear** requires all of the following at render time.
+
+- A current, accepted, non-dry-run evaluator report with a clean exit and
+  code zero. The explicit `--site`, report site and readable evaluator
+  state site must agree. All reported inputs must be present and marked
+  `ok` with valid declared lifetimes. Pending conditions and unresolved
+  deliveries prevent clearance.
+- A fresh, healthy Host Posture artifact, before its exclusive expiry.
+- Exactly one Nightshift input matching `--nightshift-db` and a readable
+  store with a current closed cycle of class `display`. A newer unfinished
+  cycle prevents clearance. A newer closed cycle cannot settle another
+  cycle awaiting AG reconciliation or requiring recovery.
+
+A current active condition, recovery, attention request or escalation stays
+visible as attention even when other required evidence is missing. The
+headline shows observation gaps alongside it. Other gaps yield unknown
+with the reason. AG, Docket and independent observer liveness remain
+outside this narrow claim.
+
+The direct NQ status and saved-check views are advisory diagnostics.
+The evaluator's own configured inputs still count toward its verdict.
+Build identities describe the installation and TLS may be disabled on
+a local deployment. These are also advisory. Missing or noncurrent
+advisories appear next to the headline and in `attention_state.advisories`.
+
 The status renderer selects closed, newest and unsettled Nightshift cycles for
 the current evaluator site. It filters a site column directly when present.
 The canonical Nightshift table has no site column. For that layout, the
