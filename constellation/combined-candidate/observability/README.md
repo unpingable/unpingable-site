@@ -29,11 +29,14 @@ The example unit disables TLS probing.
 
 **Attention-only clear** requires all of the following at render time.
 
-- A current, accepted, non-dry-run evaluator report with a clean exit and
-  code zero. The explicit `--site`, report site and readable evaluator
-  state site must agree. All reported inputs must be present and marked
-  `ok` with valid declared lifetimes. Pending conditions and unresolved
-  deliveries prevent clearance.
+- A current, accepted, non-dry-run evaluator report with a clean exit,
+  integer `exit_code` of zero and an explicit empty `unresolved_deliveries`
+  list. All reported inputs must be present and marked `ok` with valid
+  declared lifetimes. Pending conditions prevent clearance.
+- Current evaluator state from the same pass. The explicit `--site`, report
+  site and state site must agree. State `updated_at` (integer Unix seconds)
+  must match report `evaluated_at`. Both share the report age limit and
+  any earlier `fresh_until` expiry.
 - A fresh, healthy Host Posture artifact, before its exclusive expiry.
 - Exactly one Nightshift input matching `--nightshift-db` and a readable
   store with a current closed cycle of class `display`. A newer unfinished

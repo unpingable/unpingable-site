@@ -177,6 +177,16 @@ def report_presentation(report, state, now, evaluated, max_age, expected_site):
         return "CONTRADICTORY", "evaluator report has invalid fresh_until"
     if now - evaluated > max_age or (expiry is not None and now >= expiry):
         return "STALE", "evaluator report expired, last known at %s" % report["evaluated_at"]
+    # Monitor stamps state and report with the same pass time (Unix seconds).
+    updated = state.get("updated_at")
+    if type(updated) is not int:
+        return "UNKNOWN", "evaluator state lacks an integer updated_at"
+    if updated > now:
+        return "CONTRADICTORY", "evaluator state updated_at is in the future"
+    if now - updated > max_age:
+        return "STALE", "evaluator state expired, last known at %s" % iso(updated)
+    if updated != evaluated:
+        return "CONTRADICTORY", "evaluator state updated_at differs from report evaluated_at"
     return "CURRENT", None
 
 
@@ -233,6 +243,7 @@ def load_attention(a, now):
         "error": i.get("error"),
         "identity": i.get("identity") if isinstance(i.get("identity"), dict) else {},
     } for i in report.get("inputs") or []]
+    deliveries = report.get("unresolved_deliveries")
     until = ev + a.report_max_age
     if "fresh_until" in report:
         until = min(until, parse_ts(report["fresh_until"]))
@@ -259,8 +270,8 @@ def load_attention(a, now):
         "exit_class": report.get("exit_class"), "exit_code": report.get("exit_code"),
         "active": active, "pending": pending, "inputs": inputs,
         "maintenance": report.get("maintenance") or {},
-        "unresolved_deliveries": len(report.get("unresolved_deliveries") or []),
-        "state_updated_at": iso(state["updated_at"]) if isinstance(state.get("updated_at"), int) else None,
+        "unresolved_deliveries": len(deliveries) if isinstance(deliveries, list) else None,
+        "state_updated_at": iso(state["updated_at"]),
         "state_error": None,
     }
 
@@ -531,14 +542,17 @@ def build_status(a, now):
     else:
         if attention.get('lifetime_issue'):
             issues.append(attention['lifetime_issue'])
-        if attention["exit_class"] != "clean" or attention["exit_code"] != 0:
+        code = attention["exit_code"]
+        if attention["exit_class"] != "clean" or type(code) is not int or code != 0:
             issues.append("evaluator exit_class=%s (exit_code=%s)" %
-                          (attention["exit_class"], attention["exit_code"]))
+                          (attention["exit_class"], code))
         if attention["dry_run"] is not False:
             issues.append("evaluator report is a dry run or lacks a non-dry-run declaration")
         if attention["pending"]:
             issues.append("evaluator has pending conditions")
-        if attention["unresolved_deliveries"]:
+        if attention["unresolved_deliveries"] is None:
+            issues.append("evaluator report lacks a valid unresolved_deliveries list")
+        elif attention["unresolved_deliveries"]:
             issues.append("evaluator has unresolved deliveries")
         if not attention["inputs"]:
             issues.append("evaluator report has no input currentness evidence")

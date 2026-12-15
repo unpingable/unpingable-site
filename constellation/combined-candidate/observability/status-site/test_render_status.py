@@ -21,7 +21,7 @@ class ActionCoverage(unittest.TestCase):
             report = {
                 "schema": "constellation.attention_report.v1", "evaluated_at": OBSERVED,
                 "site": "test-site", "conditions": [], "inputs": [], "dry_run": False,
-                "exit_class": "clean", "exit_code": 0,
+                "exit_class": "clean", "exit_code": 0, "unresolved_deliveries": [],
             }
             db = root / "nightshift.sqlite"
             report["inputs"] = [{"kind": "nightshift", "source": str(db), "status": "ok"}]
@@ -36,7 +36,9 @@ class ActionCoverage(unittest.TestCase):
                 generated_at_unix_ms=1797271199000, fresh_until_unix_ms=1797271260000)))
             snap = json.dumps({"attention": {"class": "display"}})
             (root / "report.json").write_text(json.dumps(report))
-            (root / "state.json").write_text(json.dumps({"site": state_site or report["site"]}))
+            evaluated = datetime.fromisoformat((report["evaluated_at"] or OBSERVED).replace("Z", "+00:00"))
+            state = {"site": state_site or report["site"], "updated_at": int(evaluated.timestamp())}
+            (root / "state.json").write_text(json.dumps(state))
             if rows:
                 with sqlite3.connect(db) as con:
                     con.execute("CREATE TABLE canonical_observation_cycles "

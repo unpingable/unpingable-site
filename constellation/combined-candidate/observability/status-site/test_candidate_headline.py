@@ -13,14 +13,19 @@ FIXTURES = SCRIPT.parent
 NOW = "2026-12-14T18:00:00Z"
 OLD = "2026-12-14T12:00:00Z"
 FUTURE = "2026-12-14T19:00:00Z"
+NOW_SECONDS = 1797271200
 
 
-def render(tmp_path, fault=None, *, site="east", prepared=False):
+def render(tmp_path, fault=None, *, site="east", prepared=False, report_changes=None, state=None):
     out = tmp_path / "out"
     db = tmp_path / "nightshift.sqlite"
     source = {"kind": "nightshift", "label": "cycles", "status": "ok", "source": str(db)}
     report = dict(schema="constellation.attention_report.v1", site=site, evaluated_at=NOW,
-                  conditions=[], inputs=[source], dry_run=False, exit_class="clean", exit_code=0)
+                  conditions=[], inputs=[source], dry_run=False, exit_class="clean", exit_code=0,
+                  unresolved_deliveries=[])
+    report.update(report_changes or {})
+    if fault == "missing deliveries":
+        del report["unresolved_deliveries"]
     if fault == "missing conditions":
         del report["conditions"]
     if fault == "old report":
@@ -33,8 +38,6 @@ def render(tmp_path, fault=None, *, site="east", prepared=False):
         report["inputs"] = []
     if fault == "pending":
         report["conditions"] = [dict(id="p", first_seen=NOW, active=False)]
-    if fault == "unresolved":
-        report["unresolved_deliveries"] = [{}]
     if fault == "wrong path":
         source["source"] += ".other"
     if fault == "duplicate":
@@ -44,12 +47,14 @@ def render(tmp_path, fault=None, *, site="east", prepared=False):
     if fault != "report":
         (tmp_path / "report.json").write_text(json.dumps(report))
     if fault != "state":
-        (tmp_path / "state.json").write_text(json.dumps({"site": report["site"]}))
+        if state is None:
+            state = {"updated_at": NOW_SECONDS}
+        (tmp_path / "state.json").write_text(json.dumps({"site": report["site"], **state}))
     if fault != "posture":
         pointer = dict(schema="constellation.status_current_pointer.v1", artifact_id="sha256:" + "a" * 64)
         (tmp_path / "CURRENT").write_text(json.dumps(pointer))
         (tmp_path / "objects").mkdir()
-        now = 1797271200000  # 2026-12-14T18:00:00Z
+        now = NOW_SECONDS * 1000
         artifact = dict(schema="constellation.status_artifact.v1", aggregate_state="healthy",
                         generated_at_unix_ms=now + (1000 if fault == "future posture" else -1000),
                         fresh_until_unix_ms=now + (0 if fault == "old posture" else 60000))
@@ -83,7 +88,7 @@ def render(tmp_path, fault=None, *, site="east", prepared=False):
 @pytest.mark.parametrize("fault,reason", [
     ("missing conditions", "conditions"), ("refused posture", "subject_mismatch"),
     ("wrong posture", "site"), ("refused input", "refused"), ("missing input", "input"),
-    ("pending", "pending"), ("unresolved", "unresolved"),
+    ("pending", "pending"), ("missing deliveries", "unresolved_deliveries"),
     ("store", "Nightshift"), ("empty", "Nightshift"), ("read error", "Nightshift"),
     ("wrong path", "Nightshift"), ("duplicate", "Nightshift"), ("old cycle", "Nightshift"),
     ("future cycle", "Nightshift"), ("state", "state"), ("wrong site", "site"),
@@ -95,6 +100,47 @@ def test_gap_prevents_clear(tmp_path, fault, reason):
     assert headline["state"] == "unknown"
     assert reason in headline["reason"]
     assert reason in html.split("2. Support")[0]
+
+
+@pytest.mark.parametrize("deliveries,count,expected", [
+    (None, None, "unknown"), ({}, None, "unknown"), ("", None, "unknown"),
+    (False, None, "unknown"), ({"id": "bad"}, None, "unknown"),
+    ([{"outcome": "unknown"}], 1, "unknown"), ([], 0, "attention_only_clear"),
+])
+def test_delivery_evidence(tmp_path, deliveries, count, expected):
+    headline, html = render(tmp_path, report_changes={"unresolved_deliveries": deliveries})
+    assert headline["state"] == expected
+    report = json.loads((tmp_path / "out/status.json").read_text())["attention"]["report"]
+    assert report["unresolved_deliveries"] == count
+    if expected == "unknown":
+        assert "unresolved" in headline["reason"]
+        assert "unresolved" in html.split("2. Support")[0]
+
+
+@pytest.mark.parametrize("code", [False, 0.0, "0", None, 3])
+def test_exit_code_requires_integer_zero(tmp_path, code):
+    headline, html = render(tmp_path, report_changes={"exit_code": code})
+    assert headline["state"] == "unknown"
+    assert "exit_code" in headline["reason"]
+    assert "exit_code" in html.split("2. Support")[0]
+
+
+@pytest.mark.parametrize("state,presentation", [
+    ({}, "UNKNOWN"), ({"updated_at": None}, "UNKNOWN"),
+    ({"updated_at": False}, "UNKNOWN"), ({"updated_at": float(NOW_SECONDS)}, "UNKNOWN"),
+    ({"updated_at": str(NOW_SECONDS)}, "UNKNOWN"),
+    ({"updated_at": NOW_SECONDS - 86400}, "STALE"),
+    ({"updated_at": NOW_SECONDS + 1}, "CONTRADICTORY"),
+    ({"updated_at": NOW_SECONDS - 1}, "CONTRADICTORY"),
+])
+def test_state_must_be_current_and_match_report(tmp_path, state, presentation):
+    headline, html = render(tmp_path, state=state)
+    assert headline["state"] == "unknown"
+    report = json.loads((tmp_path / "out/status.json").read_text())["attention"]["report"]
+    assert report["presentation"] == presentation
+    assert "state" in report["stale_reason"]
+    assert report["stale_reason"] in html
+    assert not report["inputs"] and "nightshift_store_bound" not in report
 
 
 def test_closed_cycle_can_still_require_attention(tmp_path):
